@@ -1,5 +1,7 @@
 # blood-bigdecimal
 
+[![Written in Blood](.github/blood.svg)](https://github.com/anomalyco/blood)
+
 Arbitrary-precision decimal arithmetic for [Blood](https://github.com/anomalyco/blood). Choose the number of significant digits for a calculation, then round the result to a fixed number of decimal places when needed.
 
 The library stores decimal digits in groups of nine. It uses integer arithmetic throughout, has no external dependencies, and requests no host capabilities (`caps: []`).

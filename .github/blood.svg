@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="116" height="20" role="img" aria-labelledby="title">
+  <title id="title">Written in Blood</title>
+  <clipPath id="corners"><rect width="116" height="20" rx="4"/></clipPath>
+  <g clip-path="url(#corners)">
+    <path fill="#424950" d="M0 0h68v20H0z"/>
+    <path fill="#b42339" d="M68 0h48v20H68z"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">
+    <text x="34" y="14">written in</text>
+    <text x="92" y="14" font-weight="bold">Blood</text>
+  </g>
+</svg>
