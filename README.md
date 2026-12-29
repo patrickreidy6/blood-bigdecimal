@@ -9,10 +9,10 @@ The library stores decimal digits in groups of nine. It uses integer arithmetic 
 From a Blood project, run
 
 ```sh
-blood pkg add github:patrickreidy6/blood-bigdecimal@v0.1.0
+blood pkg add github:patrickreidy6/blood-bigdecimal@v0.1.0 --name bigdecimal
 ```
 
-The package namespace is `bigdecimal`. This release targets Blood 0.0.23 and 0.0.26.
+The `--name bigdecimal` flag supplies the package name because the repository name contains a hyphen. This release targets Blood 0.0.23 and 0.0.26.
 
 ## Try it
 
