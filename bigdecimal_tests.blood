@@ -1,0 +1,237 @@
+namespace bigdecimal
+
+priv fn ctx40() -> BigContext {
+    BigContext { prec: 40u32, rounding: BigRounding.HalfEven }
+}
+
+test "parse, format, compare, and arithmetic match exact decimal semantics" {
+    let a = big_parse("12345678901234567890.12345678901234567890")?
+    let b = big_parse("0.87654321098765432110")?
+    let s = big_add(a, b, ctx40())
+    assert big_to_fixed_str(s) == "12345678901234567891.00000000000000000000"
+    assert big_cmp(big_parse("1.500")?, big_parse("1.5")?) == Ordering.Equal
+    assert big_cmp(big_parse("-0.00")?, big_zero()) == Ordering.Equal
+    assert big_is_zero(big_parse("0.000")?)
+    assert big_to_fixed_str(big_neg(big_parse("3.25")?)) == "-3.25"
+    assert big_to_fixed_str(big_abs(big_parse("-3.25")?)) == "3.25"
+}
+
+test "seven rounding modes match Python Decimal examples" {
+    let p_half = big_parse("2.50005")?
+    let p_odd = big_parse("2.50015")?
+    let n_half = big_parse("-2.50005")?
+    let p_small = big_parse("2.50001")?
+    let n_small = big_parse("-2.50001")?
+
+    assert big_to_fixed_str(big_quantize(p_half, 4, BigRounding.HalfEven)) == "2.5000"
+    assert big_to_fixed_str(big_quantize(p_odd, 4, BigRounding.HalfEven)) == "2.5002"
+    assert big_to_fixed_str(big_quantize(p_half, 4, BigRounding.HalfAwayFromZero)) == "2.5001"
+    assert big_to_fixed_str(big_quantize(n_half, 4, BigRounding.HalfAwayFromZero)) == "-2.5001"
+    assert big_to_fixed_str(big_quantize(p_half, 4, BigRounding.HalfTowardZero)) == "2.5000"
+    assert big_to_fixed_str(big_quantize(p_small, 4, BigRounding.TowardZero)) == "2.5000"
+    assert big_to_fixed_str(big_quantize(p_small, 4, BigRounding.AwayFromZero)) == "2.5001"
+    assert big_to_fixed_str(big_quantize(p_small, 4, BigRounding.Ceiling)) == "2.5001"
+    assert big_to_fixed_str(big_quantize(n_small, 4, BigRounding.Ceiling)) == "-2.5000"
+    assert big_to_fixed_str(big_quantize(p_small, 4, BigRounding.Floor)) == "2.5000"
+    assert big_to_fixed_str(big_quantize(n_small, 4, BigRounding.Floor)) == "-2.5001"
+}
+
+test "knuth algorithm d division satisfies exact identity q*v + r == u" {
+    let cases: Vec<(str, str)> = [
+        ("999999999999999999999999999999999999999", "123456789012345678901"),
+        ("10000000000000000000000000000000000000000", "999999999000000001"),
+        ("31415926535897932384626433832795028841971", "2718281828459045235360287"),
+        ("18446744073709551616000000000000000000000", "9999999999999999999"),
+    ]
+    for (us, vs) in cases {
+        let u = big_parse(us)?
+        let v = big_parse(vs)?
+        let (q, r) = u_divmod(u.limbs.view_of(), v.limbs.view_of())
+        let prod = u_mul(q.view_of(), v.limbs.view_of())
+        let recon = u_add(prod.view_of(), r.view_of())
+        assert u_cmp(recon.view_of(), u.limbs.view_of()) == Ordering.Equal
+        assert u_cmp(r.view_of(), v.limbs.view_of()) == Ordering.Less
+    }
+}
+
+test "extreme exponent gaps round cleanly without allocating huge shifts" {
+    let c = ctx40()
+    let one = big_from_i64(1)
+    let tiny = big_parse("1e-500")?
+    assert big_cmp(big_add(one, tiny, c), one) == Ordering.Equal
+    let c_ceil = BigContext { prec: 10u32, rounding: BigRounding.Ceiling }
+    assert big_to_fixed_str(big_add(one, tiny, c_ceil)) == "1.000000001"
+}
+
+test "domain and division-by-zero errors are reported cleanly" {
+    let c = ctx40()
+    let div0 = try {
+        let _ = big_div(big_from_i64(1), big_zero(), c)?
+        false
+    } catch {
+        BigDecErr.DivByZero => true
+        BigDecErr.Malformed | BigDecErr.Domain | BigDecErr.InvalidPrecision => false
+    }
+    assert div0
+
+    let neg_sqrt = try {
+        let _ = big_sqrt(big_from_i64(-1), c)?
+        false
+    } catch {
+        BigDecErr.Domain => true
+        BigDecErr.Malformed | BigDecErr.DivByZero | BigDecErr.InvalidPrecision => false
+    }
+    assert neg_sqrt
+
+    let zero_ln = try {
+        let _ = big_ln(big_zero(), c)?
+        false
+    } catch {
+        BigDecErr.Domain => true
+        BigDecErr.Malformed | BigDecErr.DivByZero | BigDecErr.InvalidPrecision => false
+    }
+    assert zero_ln
+}
+
+test "40-digit div, sqrt, ln, and exp match Python 3.13 Decimal(prec=40) to the 40th digit" {
+    let c = ctx40()
+    // Exact division vectors
+    assert big_to_fixed_str(big_div(big_from_i64(1), big_from_i64(3), c)?) == "0.3333333333333333333333333333333333333333"
+    assert big_to_fixed_str(big_div(big_from_i64(1), big_from_i64(7), c)?) == "0.1428571428571428571428571428571428571429"
+
+    // sqrt vectors
+    assert big_to_fixed_str(big_sqrt(big_from_i64(2), c)?) == "1.414213562373095048801688724209698078570"
+    assert big_to_fixed_str(big_sqrt(big_parse("0.0001")?, c)?) == "0.01"
+    assert big_to_fixed_str(big_sqrt(big_parse("99.99")?, c)?) == "9.999499987499374960934765419905760409437"
+    let pi = big_parse("3.14159265358979323846264338327950288419716939937510")?
+    assert big_to_fixed_str(big_sqrt(big_mul(big_from_i64(2), pi, c), c)?) == "2.506628274631000502415765284811045253007"
+
+    // ln vectors
+    assert big_to_fixed_str(big_ln(big_parse("1.1")?, c)?) == "0.09531017980432486004395212328076509222061"
+    assert big_to_fixed_str(big_ln(big_from_i64(10), c)?) == "2.302585092994045684017991454684364207601"
+    assert big_to_fixed_str(big_ln(big_parse("0.001")?, c)?) == "-6.907755278982137052053974364053092622803"
+    assert big_to_fixed_str(big_ln(big_parse("0.5")?, c)?) == "-0.6931471805599453094172321214581765680755"
+    assert big_to_fixed_str(big_ln(big_from_i64(1_000_000), c)?) == "13.81551055796427410410794872810618524561"
+
+    // exp vectors
+    assert big_to_fixed_str(big_exp(big_from_i64(1), c)?) == "2.718281828459045235360287471352662497757"
+    assert big_to_fixed_str(big_exp(big_parse("-0.5")?, c)?) == "0.6065306597126334236037995349911804534419"
+    assert big_to_fixed_str(big_exp(big_from_i64(10), c)?) == "22026.46579480671651695790064528424436635"
+    assert big_to_fixed_str(big_exp(big_parse("25.5")?, c)?) == "118716009132.1696509652010230402333735264"
+    assert big_to_fixed_str(big_quantize(big_exp(big_parse("-12.5")?, c)?, 40, BigRounding.HalfEven))
+        == "0.0000037266531720786709929248514759504262"
+
+    // Round-trip exp(ln(x)) == x at 60-digit precision
+    let c60 = BigContext { prec: 60u32, rounding: BigRounding.HalfEven }
+    let rt = big_exp(big_ln(big_parse("42.125")?, c60)?, c60)?
+    assert big_to_fixed_str(big_quantize(rt, 55, BigRounding.HalfEven))
+        == "42.1250000000000000000000000000000000000000000000000000000"
+}
+
+test "ties at nine and eighteen discarded decimal places stay ties" {
+    assert big_to_fixed_str(big_quantize(big_parse("2.500000000")?, 0, .HalfEven)) == "2"
+    assert big_to_fixed_str(big_quantize(big_parse("-3.500000000000000000")?, 0, .HalfTowardZero)) == "-3"
+    assert big_to_fixed_str(big_quantize(big_parse("2.500000000000000001")?, 0, .HalfEven)) == "3"
+}
+
+test "small addends cannot erase or invent a carry in longer inputs" {
+    let c = BigContext { prec: 3u32, rounding: .HalfEven }
+    let tiny = big_parse("1e-50")?
+    assert big_to_fixed_str(big_add(big_parse("1.2449999999")?, tiny, c)) == "1.24"
+    assert big_to_fixed_str(big_sub(big_parse("1.2450001")?, tiny, c)) == "1.25"
+    assert big_to_fixed_str(big_sub(big_parse("1.24500001")?, big_parse("2e-8")?, c)) == "1.24"
+}
+
+test "square root distinguishes a tie from its neighbors beyond guard precision" {
+    let c = BigContext { prec: 2u32, rounding: .HalfEven }
+    assert big_to_fixed_str(big_sqrt(big_parse("1.5625000000000000000001")?, c)?) == "1.3"
+    assert big_to_fixed_str(big_sqrt(big_parse("1.5625")?, c)?) == "1.2"
+    assert big_to_fixed_str(big_sqrt(big_parse("1.8224999999999999999999")?, c)?) == "1.3"
+}
+
+test "exact results preserve the preferred decimal scale" {
+    let one = big_from_i64(1)
+    assert big_to_fixed_str(big_add(one, big_parse("0.00")?, ctx40())) == "1.00"
+    assert big_to_fixed_str(big_div(one, big_from_i64(2), ctx40())?) == "0.5"
+    assert big_to_fixed_str(big_div(big_parse("1.00")?, big_from_i64(2), ctx40())?) == "0.50"
+    assert big_to_fixed_str(big_sqrt(big_parse("0.000")?, ctx40())?) == "0.00"
+}
+
+test "oversized exponents are rejected instead of truncated" {
+    let rejected = try {
+        let _ = big_parse("1e10000000001")?
+        false
+    } catch {
+        BigDecErr.Malformed => true
+        BigDecErr.Domain | BigDecErr.DivByZero | BigDecErr.InvalidPrecision => false
+    }
+    assert rejected
+}
+
+test "directed rounding keeps the sign of tiny exponential corrections" {
+    let up = BigContext { prec: 4u32, rounding: .Ceiling }
+    let down = BigContext { prec: 4u32, rounding: .Floor }
+    let tiny = big_parse("1e-60")?
+    assert big_to_fixed_str(big_exp(tiny, up)?) == "1.001"
+    assert big_to_fixed_str(big_exp(big_neg(tiny), down)?) == "0.9999"
+}
+
+test "checked public context and malformed inputs" {
+    let ctx = big_context(40u32, .HalfEven)?
+    assert big_precision(ctx) == 40u32
+    assert big_exponent(big_parse("-12.3400")?) == -4
+    assert big_to_fixed_str(big_from_i64(std.i64.MIN)) == "-9223372036854775808"
+    let invalid: Vec<u32> = [0u32, std.u32.MAX]
+    for p in invalid {
+        let rejected = try {
+            let _ = big_context(p, .HalfEven)?
+            false
+        } catch {
+            BigDecErr.InvalidPrecision => true
+            BigDecErr.Domain | BigDecErr.DivByZero | BigDecErr.Malformed => false
+        }
+        assert rejected
+    }
+    let bad: Vec<str> = ["", ".", "+", "-.", "1.2.3", " 1", "1e", "2E+", "2e-1000000001", "NaN", "inf"]
+    for s in bad {
+        let rejected = try {
+            let _ = big_parse(s)?
+            false
+        } catch {
+            BigDecErr.Malformed => true
+            BigDecErr.Domain | BigDecErr.DivByZero | BigDecErr.InvalidPrecision => false
+        }
+        assert rejected
+    }
+}
+
+test "division keeps the remainder through rounding and carry" {
+    let c = big_context(2u32, .HalfEven)?
+    let eight = big_from_i64(8)
+    assert big_to_fixed_str(big_div(big_from_i64(1), eight, c)?) == "0.12"
+    assert big_to_fixed_str(big_div(big_parse("1.00000000000000000001")?, eight, c)?) == "0.13"
+    assert big_to_fixed_str(big_div(big_from_i64(3), eight, c)?) == "0.38"
+    assert big_to_fixed_str(big_div(big_from_i64(999), big_from_i64(100), c)?) == "10"
+    assert big_to_fixed_str(big_div(big_parse("0.0000")?, big_parse("2.0")?, c)?) == "0.000"
+}
+
+test "directed roots and logarithms retain small differences" {
+    let up = big_context(4u32, .Ceiling)?
+    let down = big_context(4u32, .Floor)?
+    assert big_to_fixed_str(big_sqrt(big_parse("1.0000000000000000000001")?, up)?) == "1.001"
+    assert big_to_fixed_str(big_sqrt(big_parse("0.9999999999999999999999")?, down)?) == "0.9999"
+    let near = big_parse("1.000000000000000000000000000000000000000000000000000000000001")?
+    assert big_cmp(big_ln(near, down)?, big_parse("9.999e-61")?) == Ordering.Equal
+    assert big_cmp(big_ln(near, up)?, big_parse("1.000e-60")?) == Ordering.Equal
+}
+
+test "exp rejects an oversized reduction factor before expanding it" {
+    let rejected = try {
+        let _ = big_exp(big_parse("1e100000000")?, ctx40())?
+        false
+    } catch {
+        BigDecErr.Domain => true
+        BigDecErr.Malformed | BigDecErr.DivByZero | BigDecErr.InvalidPrecision => false
+    }
+    assert rejected
+}

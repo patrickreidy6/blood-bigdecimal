@@ -1,0 +1,7 @@
+/// Arbitrary-precision decimal arithmetic with seven rounding modes,
+/// fixed-scale quantization, square root, natural log and exponential.
+Package {
+    name: "bigdecimal"
+    version: "0.1.0"
+    caps: []
+}

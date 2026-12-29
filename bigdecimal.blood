@@ -1,0 +1,1030 @@
+/// Arbitrary-precision base-10 floating-point decimal (`BigDec`) with explicit precision contexts,
+/// seven rounding modes, single-rounded division, fixed-scale quantization,
+/// correctly rounded square roots, and approximations to `ln` and `exp`.
+///
+/// Representation: `(-1)^neg * mantissa * 10^exp`, where `mantissa` is an unsigned arbitrary-precision
+/// integer stored in little-endian base-`10^9` `u32` limbs (`limbs.is_empty()` represents zero,
+/// canonicalized non-negative). Zero `unsafe`, zero `f64`, `caps: []`.
+namespace bigdecimal
+
+/// Limb radix: `10^9` (9 exact decimal digits per `u32` limb; `(BASE - 1)^2 < 2^64`).
+priv const BIG_BASE: u64 = 1_000_000_000u64
+
+priv const POW10_U32: [u32; 10] = [
+    1u32,
+    10u32,
+    100u32,
+    1_000u32,
+    10_000u32,
+    100_000u32,
+    1_000_000u32,
+    10_000_000u32,
+    100_000_000u32,
+    1_000_000_000u32,
+]
+
+/// Rounding policy for arbitrary-precision decimal arithmetic and quantization.
+@derive(Copy, Eq, Show)
+pub enum BigRounding {
+    /// Round to nearest; exact ties round to an even last digit (Python `ROUND_HALF_EVEN`).
+    HalfEven
+    /// Round to nearest; exact ties round away from zero (Python `ROUND_HALF_UP`).
+    HalfAwayFromZero
+    /// Round to nearest; exact ties round toward zero (`ROUND_HALF_DOWN`).
+    HalfTowardZero
+    /// Truncate toward zero (`ROUND_DOWN`).
+    TowardZero
+    /// Always round away from zero (`ROUND_UP`).
+    AwayFromZero
+    /// Round toward positive infinity (`ROUND_CEILING`).
+    Ceiling
+    /// Round toward negative infinity (`ROUND_FLOOR`).
+    Floor
+}
+
+/// Precision and rounding context controlling `BigDec` arithmetic and transcendentals.
+@derive(Copy, Eq, Show)
+pub struct BigContext {
+    /// Number of significant decimal digits (`prec >= 1`).
+    priv prec: u32
+    /// Rounding policy applied to arithmetic results.
+    pub rounding: BigRounding
+}
+
+/// Construct a context, reserving room for internal guard digits.
+pub fn big_context(prec: u32, rounding: BigRounding) -> BigContext fails { BigDecErr } {
+    if prec == 0u32 || prec > std.u32.MAX - 32u32 { fail BigDecErr.InvalidPrecision }
+    BigContext { prec, rounding }
+}
+
+/// Number of significant digits in this context.
+pub fn big_precision(ctx: BigContext) -> u32 {
+    ctx.prec
+}
+
+/// Error raised by invalid `BigDec` inputs, domain violations, or division by zero.
+@derive(Copy, Eq, Show)
+pub enum BigDecErr {
+    Malformed
+    DivByZero
+    Domain
+    InvalidPrecision
+}
+
+/// Arbitrary-precision base-10 decimal value: `(-1)^neg * limbs * 10^exp`.
+pub struct BigDec {
+    priv neg: bool
+    priv limbs: Vec<u32>
+    priv exp: i64
+}
+
+/// Exponent of the least significant digit, including trailing zeros.
+pub fn big_exponent(x: BigDec) -> i64 {
+    x.exp
+}
+
+pub fn big_zero() -> BigDec {
+    BigDec { neg: false, limbs: [], exp: 0 }
+}
+
+priv fn big_zero_exp(exp: i64) -> BigDec {
+    BigDec { neg: false, limbs: [], exp }
+}
+
+priv fn big_make(neg: bool, move limbs: Vec<u32>, exp: i64) -> BigDec {
+    let trimmed = limbs
+    u_trim(mut trimmed)
+    if trimmed.is_empty() {
+        BigDec { neg: false, limbs: [], exp }
+    } else {
+        BigDec { neg, limbs: trimmed, exp }
+    }
+}
+
+pub fn big_from_i64(v: i64) -> BigDec {
+    if v == 0 { return big_zero() }
+    let neg = v < 0
+    let mag: u64 = if v == std.i64.MIN {
+        9_223_372_036_854_775_808u64
+    } else if v < 0 {
+        (-v).to_u64()
+    } else {
+        v.to_u64()
+    }
+    big_from_u64_signed(neg, mag, 0)
+}
+
+priv fn big_from_u64_signed(neg: bool, mag_in: u64, exp: i64) -> BigDec {
+    if mag_in == 0u64 { return big_zero_exp(exp) }
+    let mag = mag_in
+    let limbs: Vec<u32> = []
+    while mag > 0u64 {
+        limbs.push((mag % BIG_BASE).to_u32())
+        mag /= BIG_BASE
+    }
+    BigDec { neg, limbs, exp }
+}
+
+pub fn big_is_zero(x: BigDec) -> bool {
+    x.limbs.is_empty()
+}
+
+pub fn big_neg(x: BigDec) -> BigDec {
+    if x.limbs.is_empty() {
+        BigDec { neg: false, limbs: [], exp: x.exp }
+    } else {
+        BigDec { neg: !x.neg, limbs: x.limbs.clone(), exp: x.exp }
+    }
+}
+
+pub fn big_abs(x: BigDec) -> BigDec {
+    BigDec { neg: false, limbs: x.limbs.clone(), exp: x.exp }
+}
+
+// --- Unsigned base-10^9 big integer helpers ---
+
+priv fn u_trim(mut a: Vec<u32>) {
+    while !a.is_empty() && a[a.len() - 1u64] == 0u32 {
+        let ok = try {
+            let _ = a.pop()?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        if !ok { break }
+    }
+}
+
+priv fn digits_u32(v: u32) -> u64 {
+    if v >= 100_000_000u32 { return 9u64 }
+    if v >= 10_000_000u32 { return 8u64 }
+    if v >= 1_000_000u32 { return 7u64 }
+    if v >= 100_000u32 { return 6u64 }
+    if v >= 10_000u32 { return 5u64 }
+    if v >= 1_000u32 { return 4u64 }
+    if v >= 100u32 { return 3u64 }
+    if v >= 10u32 { return 2u64 }
+    if v > 0u32 { return 1u64 }
+    0u64
+}
+
+priv fn u_num_digits(a: [u32]) -> u64 {
+    let n = a.len()
+    if n == 0u64 { return 0u64 }
+    (n - 1u64) * 9u64 + digits_u32(a[n - 1u64])
+}
+
+priv fn u_cmp(a: [u32], b: [u32]) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    if na < nb { return Ordering.Less }
+    if na > nb { return Ordering.Greater }
+    let i = na
+    while i > 0u64 {
+        i -= 1u64
+        if a[i] < b[i] { return Ordering.Less }
+        if a[i] > b[i] { return Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+priv fn u_add(a: [u32], b: [u32]) -> Vec<u32> {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na > nb { na } else { nb }
+    let out: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let carry: u64 = 0u64
+    for i in 0u64..n {
+        let av = if i < na { a[i].to_u64() } else { 0u64 }
+        let bv = if i < nb { b[i].to_u64() } else { 0u64 }
+        let s = av + bv + carry
+        if s >= BIG_BASE {
+            out.push((s - BIG_BASE).to_u32())
+            carry = 1u64
+        } else {
+            out.push(s.to_u32())
+            carry = 0u64
+        }
+    }
+    if carry > 0u64 { out.push(carry.to_u32()) }
+    out
+}
+
+priv fn u_add_u32(a: [u32], inc: u32) -> Vec<u32> {
+    if inc == 0u32 { return a.to_vec() }
+    let n = a.len()
+    let out: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let carry: u64 = inc.to_u64()
+    for i in 0u64..n {
+        let s = a[i].to_u64() + carry
+        if s >= BIG_BASE {
+            out.push((s - BIG_BASE).to_u32())
+            carry = 1u64
+        } else {
+            out.push(s.to_u32())
+            carry = 0u64
+        }
+    }
+    if carry > 0u64 { out.push(carry.to_u32()) }
+    out
+}
+
+priv fn u_sub(a: [u32], b: [u32]) -> Vec<u32> {
+    // Assumes a >= b.
+    let na = a.len()
+    let nb = b.len()
+    let out: Vec<u32> = Vec.with_capacity(na)
+    let borrow: u64 = 0u64
+    for i in 0u64..na {
+        let av = a[i].to_u64()
+        let bv = (if i < nb { b[i].to_u64() } else { 0u64 }) + borrow
+        if av >= bv {
+            out.push((av - bv).to_u32())
+            borrow = 0u64
+        } else {
+            out.push((av + BIG_BASE - bv).to_u32())
+            borrow = 1u64
+        }
+    }
+    u_trim(mut out)
+    out
+}
+
+priv fn u_mul_u32(a: [u32], m: u32) -> Vec<u32> {
+    if a.is_empty() || m == 0u32 { return [] }
+    if m == 1u32 { return a.to_vec() }
+    let n = a.len()
+    let out: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let carry: u64 = 0u64
+    let m64 = m.to_u64()
+    for i in 0u64..n {
+        let prod = a[i].to_u64() * m64 + carry
+        out.push((prod % BIG_BASE).to_u32())
+        carry = prod / BIG_BASE
+    }
+    if carry > 0u64 { out.push(carry.to_u32()) }
+    out
+}
+
+priv fn u_mul(a: [u32], b: [u32]) -> Vec<u32> {
+    let na = a.len()
+    let nb = b.len()
+    if na == 0u64 || nb == 0u64 { return [] }
+    let out: Vec<u32> = []
+    for _ in 0u64..(na + nb) { out.push(0u32) }
+    for i in 0u64..na {
+        let ai = a[i].to_u64()
+        let carry: u64 = 0u64
+        for j in 0u64..nb {
+            let cur = out[i + j].to_u64() + ai * b[j].to_u64() + carry
+            out[i + j] = (cur % BIG_BASE).to_u32()
+            carry = cur / BIG_BASE
+        }
+        let k = i + nb
+        while carry > 0u64 {
+            let cur = out[k].to_u64() + carry
+            out[k] = (cur % BIG_BASE).to_u32()
+            carry = cur / BIG_BASE
+            k += 1u64
+        }
+    }
+    u_trim(mut out)
+    out
+}
+
+priv fn u_div_u32(a: [u32], d: u32) -> (Vec<u32>, u32) {
+    let n = a.len()
+    if n == 0u64 { return ([], 0u32) }
+    let q: Vec<u32> = []
+    for _ in 0u64..n { q.push(0u32) }
+    let rem: u64 = 0u64
+    let d64 = d.to_u64()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let cur = rem * BIG_BASE + a[i].to_u64()
+        q[i] = (cur / d64).to_u32()
+        rem = cur % d64
+    }
+    u_trim(mut q)
+    (q, rem.to_u32())
+}
+
+/// Exact unsigned division in base `10^9` (Knuth Algorithm D) returning `(quotient, remainder)`.
+priv fn u_divmod(u_in: [u32], v_in: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let cmp = u_cmp(u_in, v_in)
+    if cmp == Ordering.Less {
+        return ([], u_in.to_vec())
+    }
+    if cmp == Ordering.Equal {
+        return ([1u32], [])
+    }
+    let n = v_in.len()
+    if n == 1u64 {
+        let (q, r) = u_div_u32(u_in, v_in[0u64])
+        let rv: Vec<u32> = if r == 0u32 { [] } else { [r] }
+        return (q, rv)
+    }
+
+    let m = u_in.len() - n
+    let d = (BIG_BASE / (v_in[n - 1u64].to_u64() + 1u64)).to_u32()
+    let u: Vec<u32> = if d > 1u32 { u_mul_u32(u_in, d) } else { u_in.to_vec() }
+    let need_u = m + n + 1u64
+    if u.len() < need_u {
+        u.reserve(need_u - u.len())
+        while u.len() < need_u { u.push(0u32) }
+    }
+    let v: Vec<u32> = if d > 1u32 { u_mul_u32(v_in, d) } else { v_in.to_vec() }
+
+    let vn1 = v[n - 1u64].to_u64()
+    let vn2 = v[n - 2u64].to_u64()
+    let q: Vec<u32> = []
+    for _ in 0u64..(m + 1u64) { q.push(0u32) }
+
+    let step = m + 1u64
+    while step > 0u64 {
+        step -= 1u64
+        let j = step
+        let num = u[j + n].to_u64() * BIG_BASE + u[j + n - 1u64].to_u64()
+        let qhat = num / vn1
+        let rhat = num % vn1
+        if qhat >= BIG_BASE {
+            qhat = BIG_BASE - 1u64
+            rhat = num - qhat * vn1
+        }
+        while rhat < BIG_BASE && qhat * vn2 > rhat * BIG_BASE + u[j + n - 2u64].to_u64() {
+            qhat -= 1u64
+            rhat += vn1
+        }
+
+        // Subtract qhat * v from u[j..=j+n].
+        let mul_carry: u64 = 0u64
+        let sub_borrow: u64 = 0u64
+        for i in 0u64..n {
+            let prod = qhat * v[i].to_u64() + mul_carry
+            mul_carry = prod / BIG_BASE
+            let sub_val = (prod % BIG_BASE) + sub_borrow
+            let ui = u[j + i].to_u64()
+            if ui >= sub_val {
+                u[j + i] = (ui - sub_val).to_u32()
+                sub_borrow = 0u64
+            } else {
+                u[j + i] = (ui + BIG_BASE - sub_val).to_u32()
+                sub_borrow = 1u64
+            }
+        }
+        let top_sub = mul_carry + sub_borrow
+        let utop = u[j + n].to_u64()
+        if utop < top_sub {
+            // Add back v once and decrement qhat.
+            u[j + n] = (utop + BIG_BASE - top_sub).to_u32()
+            qhat -= 1u64
+            let add_carry: u64 = 0u64
+            for i in 0u64..n {
+                let s = u[j + i].to_u64() + v[i].to_u64() + add_carry
+                if s >= BIG_BASE {
+                    u[j + i] = (s - BIG_BASE).to_u32()
+                    add_carry = 1u64
+                } else {
+                    u[j + i] = s.to_u32()
+                    add_carry = 0u64
+                }
+            }
+            let stop = u[j + n].to_u64() + add_carry
+            u[j + n] = (stop % BIG_BASE).to_u32()
+        } else {
+            u[j + n] = (utop - top_sub).to_u32()
+        }
+        q[j] = qhat.to_u32()
+    }
+
+    u_trim(mut q)
+    let r_raw: Vec<u32> = []
+    for i in 0u64..n { r_raw.push(u[i]) }
+    u_trim(mut r_raw)
+    let rem = if d > 1u32 {
+        let (rq, _) = u_div_u32(r_raw.view_of(), d)
+        rq
+    } else {
+        r_raw
+    }
+    (q, rem)
+}
+
+priv fn u_mul_pow10(a: [u32], k: u64) -> Vec<u32> {
+    if a.is_empty() || k == 0u64 { return a.to_vec() }
+    let whole = k / 9u64
+    let rem = k % 9u64
+    let scaled = if rem == 0u64 { a.to_vec() } else { u_mul_u32(a, POW10_U32[rem]) }
+    if whole == 0u64 { return scaled }
+    let out: Vec<u32> = Vec.with_capacity(whole + scaled.len())
+    for _ in 0u64..whole { out.push(0u32) }
+    for x in scaled { out.push(x) }
+    out
+}
+
+priv fn should_round_up(gt_half: bool, eq_half: bool, any_rem: bool, neg: bool, q_odd: bool, mode: BigRounding) -> bool {
+    match mode {
+        .HalfEven => gt_half || (eq_half && q_odd)
+        .HalfAwayFromZero => gt_half || eq_half
+        .HalfTowardZero => gt_half
+        .TowardZero => false
+        .AwayFromZero => any_rem
+        .Ceiling => !neg && any_rem
+        .Floor => neg && any_rem
+    }
+}
+
+/// Divides unsigned integer `a` by `10^k`, combining any external non-zero `extra_sticky` tail,
+/// and rounds according to `(neg, mode)`.
+priv fn u_div_pow10_round(a: [u32], k: u64, extra_sticky: bool, neg: bool, mode: BigRounding) -> Vec<u32> {
+    if k == 0u64 {
+        assert !extra_sticky
+        return a.to_vec()
+    }
+    if k > u_num_digits(a) {
+        if should_round_up(false, false, !a.is_empty() || extra_sticky, neg, false, mode) {
+            return [1u32]
+        }
+        return []
+    }
+
+    // Leave the first discarded digit in the high part, including when k
+    // is a multiple of nine. Only digits *below* it can break an exact tie.
+    let whole = (k - 1u64) / 9u64
+    let rem = k - whole * 9u64
+    let sticky = extra_sticky
+    for i in 0u64..whole {
+        if a[i] != 0u32 { sticky = true }
+    }
+    let hi: Vec<u32> = Vec.with_capacity(a.len() - whole)
+    for i in whole..a.len() { hi.push(a[i]) }
+    let (q, tail) = u_div_u32(hi.view_of(), POW10_U32[rem])
+    let half = POW10_U32[rem] / 2u32
+    let gt_half = tail > half || (tail == half && sticky)
+    let eq_half = tail == half && !sticky
+    let q_odd = !q.is_empty() && (q[0u64] & 1u32) == 1u32
+    if should_round_up(gt_half, eq_half, tail != 0u32 || sticky, neg, q_odd, mode) {
+        return u_add_u32(q.view_of(), 1u32)
+    }
+    q
+}
+
+// --- Core BigDec operations ---
+
+/// Rounds `x` to `ctx.prec` significant decimal digits using `ctx.rounding`.
+pub fn big_round_ctx(x: BigDec, ctx: BigContext) -> BigDec {
+    big_round_tail(x, ctx, false)
+}
+
+// sticky records a nonzero remainder below the supplied guard digit(s).
+priv fn big_round_tail(x: BigDec, ctx: BigContext, sticky: bool) -> BigDec {
+    let nd = u_num_digits(x.limbs.view_of())
+    let p = ctx.prec.to_u64()
+    if nd <= p {
+        assert !sticky
+        return x.clone()
+    }
+    let drop = nd - p
+    let q = u_div_pow10_round(x.limbs.view_of(), drop, sticky, x.neg, ctx.rounding)
+    let new_exp = x.exp + drop.to_i64()
+    if u_num_digits(q.view_of()) > p {
+        let (q2, _) = u_div_u32(q.view_of(), 10u32)
+        return big_make(x.neg, q2, new_exp + 1)
+    }
+    big_make(x.neg, q, new_exp)
+}
+
+/// Quantizes `x` to fixed decimal scale `places` (`10^(-places)`), e.g., `places = 4` -> `0.0001`.
+pub fn big_quantize(x: BigDec, places: i64, mode: BigRounding) -> BigDec {
+    let target_exp = -places
+    if x.limbs.is_empty() {
+        return big_zero_exp(target_exp)
+    }
+    if x.exp == target_exp {
+        return x.clone()
+    }
+    if x.exp > target_exp {
+        let shift = (x.exp - target_exp).to_u64()
+        let limbs = u_mul_pow10(x.limbs.view_of(), shift)
+        return big_make(x.neg, limbs, target_exp)
+    }
+    let drop = (target_exp - x.exp).to_u64()
+    let q = u_div_pow10_round(x.limbs.view_of(), drop, false, x.neg, mode)
+    big_make(x.neg, q, target_exp)
+}
+
+/// Mathematical comparison of two `BigDec` values (ignoring trailing-zero scale differences).
+pub fn big_cmp(a: BigDec, b: BigDec) -> Ordering {
+    let az = a.limbs.is_empty()
+    let bz = b.limbs.is_empty()
+    if az && bz { return Ordering.Equal }
+    if az { return if b.neg { Ordering.Greater } else { Ordering.Less } }
+    if bz { return if a.neg { Ordering.Less } else { Ordering.Greater } }
+    if a.neg != b.neg {
+        return if a.neg { Ordering.Less } else { Ordering.Greater }
+    }
+    let mag_ord = big_cmp_abs(a, b)
+    if a.neg {
+        match mag_ord {
+            .Less => Ordering.Greater
+            .Equal => Ordering.Equal
+            .Greater => Ordering.Less
+        }
+    } else {
+        mag_ord
+    }
+}
+
+priv fn big_cmp_abs(a: BigDec, b: BigDec) -> Ordering {
+    let na = u_num_digits(a.limbs.view_of())
+    let nb = u_num_digits(b.limbs.view_of())
+    if na == 0u64 && nb == 0u64 { return Ordering.Equal }
+    if na == 0u64 { return Ordering.Less }
+    if nb == 0u64 { return Ordering.Greater }
+    let top_a = a.exp + na.to_i64() - 1
+    let top_b = b.exp + nb.to_i64() - 1
+    if top_a < top_b { return Ordering.Less }
+    if top_a > top_b { return Ordering.Greater }
+    if a.exp == b.exp {
+        return u_cmp(a.limbs.view_of(), b.limbs.view_of())
+    }
+    if a.exp > b.exp {
+        let sa = u_mul_pow10(a.limbs.view_of(), (a.exp - b.exp).to_u64())
+        return u_cmp(sa.view_of(), b.limbs.view_of())
+    }
+    let sb = u_mul_pow10(b.limbs.view_of(), (b.exp - a.exp).to_u64())
+    u_cmp(a.limbs.view_of(), sb.view_of())
+}
+
+// A zero can add trailing zeros, but never past the available precision.
+priv fn big_add_zero(x: BigDec, zero_exp: i64, ctx: BigContext) -> BigDec {
+    if x.limbs.is_empty() {
+        return big_zero_exp(if x.exp < zero_exp { x.exp } else { zero_exp })
+    }
+    let room = ctx.prec.to_i64() - u_num_digits(x.limbs.view_of()).to_i64()
+    if room <= 0 || x.exp <= zero_exp { return big_round_ctx(x, ctx) }
+    let shift = if x.exp - zero_exp < room { x.exp - zero_exp } else { room }
+    big_make(x.neg, u_mul_pow10(x.limbs.view_of(), shift.to_u64()), x.exp - shift)
+}
+
+/// Exact addition/subtraction rounded to `ctx.prec` with `ctx.rounding`.
+pub fn big_add(a: BigDec, b: BigDec, ctx: BigContext) -> BigDec {
+    if a.limbs.is_empty() { return big_add_zero(b, a.exp, ctx) }
+    if b.limbs.is_empty() { return big_add_zero(a, b.exp, ctx) }
+
+    // Ensure `hi` has the larger (or equal) top exponent to guard huge exponent gaps.
+    let na = u_num_digits(a.limbs.view_of())
+    let nb = u_num_digits(b.limbs.view_of())
+    let top_a = a.exp + na.to_i64() - 1
+    let top_b = b.exp + nb.to_i64() - 1
+    let (hi, lo, top_hi, top_lo) = if top_a >= top_b {
+        (a.clone(), b.clone(), top_a, top_b)
+    } else {
+        (b.clone(), a.clone(), top_b, top_a)
+    }
+
+    let p = ctx.prec.to_i64()
+    // A far smaller operand can be represented by one nonzero digit
+    // only below *both* the rounding window and every digit of hi.
+    // Otherwise the tails might cancel or carry across a midpoint.
+    let guard = top_hi - p - 2
+    let guard_exp = if guard < hi.exp { guard } else { hi.exp - 1 }
+    if top_lo < guard_exp {
+        let aligned = u_mul_pow10(hi.limbs.view_of(), (hi.exp - guard_exp).to_u64())
+        let res = if hi.neg == lo.neg {
+            u_add_u32(aligned.view_of(), 1u32)
+        } else {
+            u_sub(aligned.view_of(), [1u32])
+        }
+        return big_round_ctx(big_make(hi.neg, res, guard_exp), ctx)
+    }
+
+    // Align exponents directly.
+    let exp = if hi.exp < lo.exp { hi.exp } else { lo.exp }
+    let hm = if hi.exp > exp { u_mul_pow10(hi.limbs.view_of(), (hi.exp - exp).to_u64()) } else { hi.limbs.clone() }
+    let lm = if lo.exp > exp { u_mul_pow10(lo.limbs.view_of(), (lo.exp - exp).to_u64()) } else { lo.limbs.clone() }
+
+    if hi.neg == lo.neg {
+        let sm = u_add(hm.view_of(), lm.view_of())
+        return big_round_ctx(big_make(hi.neg, sm, exp), ctx)
+    }
+    match u_cmp(hm.view_of(), lm.view_of()) {
+        .Equal => big_zero_exp(exp)
+        .Greater => {
+            let dm = u_sub(hm.view_of(), lm.view_of())
+            big_round_ctx(big_make(hi.neg, dm, exp), ctx)
+        }
+        .Less => {
+            let dm = u_sub(lm.view_of(), hm.view_of())
+            big_round_ctx(big_make(lo.neg, dm, exp), ctx)
+        }
+    }
+}
+
+pub fn big_sub(a: BigDec, b: BigDec, ctx: BigContext) -> BigDec {
+    big_add(a, big_neg(b), ctx)
+}
+
+pub fn big_mul(a: BigDec, b: BigDec, ctx: BigContext) -> BigDec {
+    let exp = a.exp + b.exp
+    if a.limbs.is_empty() || b.limbs.is_empty() {
+        return big_zero_exp(exp)
+    }
+    let neg = a.neg != b.neg
+    let prod = u_mul(a.limbs.view_of(), b.limbs.view_of())
+    big_round_ctx(big_make(neg, prod, exp), ctx)
+}
+
+/// Exact single-rounded division `a / b` to `ctx.prec` significant decimal digits.
+pub fn big_div(a: BigDec, b: BigDec, ctx: BigContext) -> BigDec fails { BigDecErr } {
+    if b.limbs.is_empty() { fail BigDecErr.DivByZero }
+    let ideal_exp = a.exp - b.exp
+    if a.limbs.is_empty() { return big_zero_exp(ideal_exp) }
+    let na = u_num_digits(a.limbs.view_of()).to_i64()
+    let nb = u_num_digits(b.limbs.view_of()).to_i64()
+    let p = ctx.prec.to_i64()
+
+    // Keep one or two guard digits. The exact remainder distinguishes
+    // values beyond the halfway point from ties without rounding twice.
+    let shift = nb + p + 1 - na
+    let num = if shift > 0 { u_mul_pow10(a.limbs.view_of(), shift.to_u64()) } else { a.limbs.clone() }
+    let den = if shift < 0 { u_mul_pow10(b.limbs.view_of(), (-shift).to_u64()) } else { b.limbs.clone() }
+    let (q, r) = u_divmod(num.view_of(), den.view_of())
+    let drop = u_num_digits(q.view_of()) - ctx.prec.to_u64()
+    let exact = r.is_empty() && q[0u64] % POW10_U32[drop] == 0u32
+    let value = big_make(a.neg != b.neg, q, ideal_exp - shift)
+    let rounded = big_round_tail(value, ctx, !r.is_empty())
+    if exact { return big_strip_zeros_to(rounded, ideal_exp) }
+    rounded
+}
+
+// --- Parsing & Formatting ---
+
+priv fn is_dec_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Parses a decimal string (optional sign, point and exponent of magnitude up to 10^9) into an exact `BigDec`.
+pub fn big_parse(s: str) -> BigDec fails { BigDecErr } {
+    let n = s.len()
+    if n == 0u64 { fail BigDecErr.Malformed }
+    let i: u64 = 0u64
+    let neg = false
+    if s.byte(i) == 45u8 {
+        neg = true
+        i += 1u64
+    } else if s.byte(i) == 43u8 {
+        i += 1u64
+    }
+    if i >= n { fail BigDecErr.Malformed }
+
+    let digits: Vec<u8> = []
+    let seen_dot = false
+    let frac_digits: i64 = 0
+    let total_digits: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if is_dec_digit(b) {
+            total_digits += 1u64
+            if !digits.is_empty() || b != 48u8 {
+                digits.push(b - 48u8)
+            }
+            if seen_dot { frac_digits += 1 }
+            i += 1u64
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if total_digits == 0u64 { fail BigDecErr.Malformed }
+
+    let sci_exp: i64 = 0
+    if i < n {
+        let eb = s.byte(i)
+        if eb != 101u8 && eb != 69u8 { fail BigDecErr.Malformed }
+        i += 1u64
+        let eneg = false
+        if i < n && (s.byte(i) == 45u8 || s.byte(i) == 43u8) {
+            eneg = s.byte(i) == 45u8
+            i += 1u64
+        }
+        let edigits: u64 = 0u64
+        while i < n {
+            let b = s.byte(i)
+            if !is_dec_digit(b) { fail BigDecErr.Malformed }
+            sci_exp = sci_exp * 10 + (b - 48u8).to_i64()
+            if sci_exp > 1_000_000_000 { fail BigDecErr.Malformed }
+            edigits += 1u64
+            i += 1u64
+        }
+        if edigits == 0u64 { fail BigDecErr.Malformed }
+        if eneg { sci_exp = -sci_exp }
+    }
+    if i != n { fail BigDecErr.Malformed }
+
+    let exp = sci_exp - frac_digits
+    if digits.is_empty() {
+        return big_zero_exp(exp)
+    }
+
+    // Pack base-10 digits from least-significant end into base-10^9 limbs.
+    let limbs: Vec<u32> = []
+    let pos = digits.len()
+    while pos > 0u64 {
+        let start = if pos >= 9u64 { pos - 9u64 } else { 0u64 }
+        let chunk: u32 = 0u32
+        for k in start..pos {
+            chunk = chunk * 10u32 + digits[k].to_u32()
+        }
+        limbs.push(chunk)
+        pos = start
+    }
+    big_make(neg, limbs, exp)
+}
+
+/// Converts unsigned base-10^9 limbs to decimal ASCII digits (most significant first).
+priv fn u_to_digit_bytes(a: [u32]) -> Vec<u8> {
+    if a.is_empty() { return [48u8] }
+    let out: Vec<u8> = []
+    let top = a[a.len() - 1u64]
+    let top_d: Vec<u8> = []
+    let t = top
+    while t > 0u32 {
+        top_d.push((48u32 + (t % 10u32)).to_u8())
+        t /= 10u32
+    }
+    let j = top_d.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(top_d[j])
+    }
+    let i = a.len() - 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let v = a[i]
+        let p = 100_000_000u32
+        while p > 0u32 {
+            out.push((48u32 + ((v / p) % 10u32)).to_u8())
+            p /= 10u32
+        }
+    }
+    out
+}
+
+/// Formats `x` in plain fixed-point notation (matching Python `format(d, "f")`).
+pub fn big_to_fixed_str(x: BigDec) -> str {
+    let out = std.bytes.Bytes.new()
+    if x.neg && !x.limbs.is_empty() {
+        out.push_byte(45u8)
+    }
+    let digits: Vec<u8> = if x.limbs.is_empty() { [48u8] } else { u_to_digit_bytes(x.limbs.view_of()) }
+    if x.exp >= 0 {
+        for d in digits { out.push_byte(d) }
+        if !x.limbs.is_empty() {
+            for _ in 0..x.exp { out.push_byte(48u8) }
+        }
+    } else {
+        let scale = (-x.exp).to_u64()
+        let nd = digits.len()
+        if nd > scale {
+            let split = nd - scale
+            for i in 0u64..split { out.push_byte(digits[i]) }
+            out.push_byte(46u8)
+            for i in split..nd { out.push_byte(digits[i]) }
+        } else {
+            out.push_byte(48u8)
+            out.push_byte(46u8)
+            for _ in 0u64..(scale - nd) { out.push_byte(48u8) }
+            for d in digits { out.push_byte(d) }
+        }
+    }
+    // Every byte above is an ASCII digit, sign or point.
+    try { out.to_str()? } catch { std.Malformed { .. } => {
+        assert false
+        ""
+    } }
+}
+
+// --- Transcendental functions: sqrt, ln, exp ---
+
+// Integer Newton iteration from an upper bound. Stop at floor(sqrt(n)),
+// including when the final two integer approximations would oscillate.
+priv fn u_sqrt(n: [u32], root_digits: u64) -> Vec<u32> {
+    let y = u_mul_pow10([1u32], root_digits)
+    loop {
+        let (q, _) = u_divmod(n, y.view_of())
+        let sum = u_add(y.view_of(), q.view_of())
+        let (next, _) = u_div_u32(sum.view_of(), 2u32)
+        if u_cmp(next.view_of(), y.view_of()) != Ordering.Less { return y }
+        y = next
+    }
+}
+
+priv fn floor_half(n: i64) -> i64 {
+    if n < 0 && n % 2 != 0 { n / 2 - 1 } else { n / 2 }
+}
+
+/// Square root rounded once from an integer root with one extra digit.
+pub fn big_sqrt(x: BigDec, ctx: BigContext) -> BigDec fails { BigDecErr } {
+    if x.neg { fail BigDecErr.Domain }
+    let ideal_exp = floor_half(x.exp)
+    if x.limbs.is_empty() { return big_zero_exp(ideal_exp) }
+
+    // The scaled root has p + 1 digits. Truncating the radicand first
+    // preserves its integer root. Compare the square with the *original*
+    // input to recover any remaining fraction, even far beyond a tie.
+    let unit = floor_half(big_top_exp(x)) - ctx.prec.to_i64()
+    let scaled = big_quantize(x, -2 * unit, .TowardZero)
+    let q = u_sqrt(scaled.limbs.view_of(), ctx.prec.to_u64() + 1u64)
+    let square = big_make(false, u_mul(q.view_of(), q.view_of()), unit * 2)
+    let sticky = big_cmp(square, x) != Ordering.Equal
+    let exact = !sticky && q[0u64] % 10u32 == 0u32
+    let rounded = big_round_tail(big_make(false, q, unit), ctx, sticky)
+    if exact { return big_strip_zeros_to(rounded, ideal_exp) }
+    rounded
+}
+
+priv fn big_strip_zeros_to(x: BigDec, max_exp: i64) -> BigDec {
+    if x.limbs.is_empty() || x.exp >= max_exp { return x.clone() }
+    let zeros: u64 = 0u64
+    for limb in x.limbs {
+        if limb == 0u32 {
+            zeros += 9u64
+        } else {
+            let v = limb
+            while v % 10u32 == 0u32 {
+                zeros += 1u64
+                v /= 10u32
+            }
+            break
+        }
+    }
+    let limit = (max_exp - x.exp).to_u64()
+    let drop = if zeros < limit { zeros } else { limit }
+    let q = u_div_pow10_round(x.limbs.view_of(), drop, false, x.neg, .TowardZero)
+    big_make(x.neg, q, x.exp + drop.to_i64())
+}
+
+/// Computes `ln(z)` for `z > 0` using repeated square roots (`2^k` reduction) followed by the
+/// rapidly convergent hyperbolic arctangent series `ln(u) = 2 * sum_{j>=0} y^(2j+1) / (2j+1)`.
+priv fn big_ln_reduced(z_in: BigDec, wprec: u32) -> BigDec fails { BigDecErr } {
+    let wctx = BigContext { prec: wprec, rounding: BigRounding.HalfEven }
+    let one = big_from_i64(1)
+    let two = big_from_i64(2)
+
+    // Repeated square roots until |u - 1| < 0.01 (typically 7-8 sqrts for z in [0.3, 10]).
+    let u = z_in.clone()
+    let k: u64 = 0u64
+    let lo_bound = big_parse("0.99")?
+    let hi_bound = big_parse("1.01")?
+    while big_cmp(u, lo_bound) == Ordering.Less || big_cmp(u, hi_bound) == Ordering.Greater {
+        u = big_sqrt(u, wctx)?
+        k += 1u64
+    }
+
+    let num = big_sub(u, one, wctx)
+    let den = big_add(u, one, wctx)
+    let y = big_div(num, den, wctx)?
+    if big_is_zero(y) { return big_zero() }
+    let y2 = big_mul(y, y, wctx)
+
+    let sum = y.clone()
+    let power = y
+    let denom: i64 = 1
+    let min_exp = big_top_exp(sum) - wprec.to_i64() - 2
+    loop {
+        denom += 2
+        power = big_mul(power, y2, wctx)
+        if big_is_zero(power) { break }
+        let term = big_div(power, big_from_i64(denom), wctx)?
+        sum = big_add(sum, term, wctx)
+        if big_is_zero(term) || big_top_exp(term) < min_exp { break }
+    }
+
+    // Multiply by 2^(k + 1).
+    let scale = two.clone()
+    for _ in 0u64..k {
+        scale = big_mul(scale, two, wctx)
+    }
+    big_mul(sum, scale, wctx)
+}
+
+priv fn big_top_exp(x: BigDec) -> i64 {
+    assert !x.limbs.is_empty()
+    x.exp + u_num_digits(x.limbs.view_of()).to_i64() - 1
+}
+
+priv const LN10_100: str = "2.302585092994045684017991454684364207601101488628772976033327900967572609677352480235997205089598298341968"
+
+priv fn big_ln10(wprec: u32) -> BigDec fails { BigDecErr } {
+    if wprec <= 100u32 {
+        let full = big_parse(LN10_100)?
+        return big_round_ctx(full, BigContext { prec: wprec, rounding: BigRounding.HalfEven })
+    }
+    big_ln_reduced(big_from_i64(10), wprec)?
+}
+
+/// Arbitrary-precision natural logarithm `ln(x)` (`x > 0`), evaluated with guard precision and rounded to `ctx`.
+pub fn big_ln(x: BigDec, ctx: BigContext) -> BigDec fails { BigDecErr } {
+    if x.limbs.is_empty() || x.neg { fail BigDecErr.Domain }
+    let one = big_from_i64(1)
+    if big_cmp(x, one) == Ordering.Equal { return big_zero() }
+
+    let wprec = ctx.prec + 16u32
+    let wctx = BigContext { prec: wprec, rounding: BigRounding.HalfEven }
+
+    // Near one, the correction to ln(1 + d) is too small to survive
+    // intermediate rounding. Keep its sign in the final rounding step.
+    let delta = big_sub(x, one, wctx)
+    if big_top_exp(delta) < -ctx.prec.to_i64() - 2 {
+        let correction = big_div(big_mul(delta, delta, wctx), big_from_i64(2), wctx)?
+        return big_sub(delta, correction, ctx)
+    }
+
+    // Normalize x = m * 10^e with 0.316 <= m <= 3.162.
+    let e = big_top_exp(x)
+    let m = BigDec { neg: false, limbs: x.limbs.clone(), exp: x.exp - e }
+    let thresh = big_parse("3.162")?
+    if big_cmp(m, thresh) == Ordering.Greater {
+        m = BigDec { neg: false, limbs: m.limbs, exp: m.exp - 1 }
+        e += 1
+    }
+
+    let ln_m = big_ln_reduced(m, wprec)?
+    let total = if e == 0 {
+        ln_m
+    } else {
+        let ln10 = big_ln10(wprec)?
+        big_add(ln_m, big_mul(big_from_i64(e), ln10, wctx), wctx)
+    }
+    big_round_ctx(total, ctx)
+}
+
+/// Converts a small integer-valued `BigDec` (rounded to nearest integer) into `i64`.
+priv fn big_round_to_i64(x: BigDec) -> i64 fails { BigDecErr } {
+    let r = big_quantize(x, 0, BigRounding.HalfEven)
+    if r.limbs.is_empty() { return 0 }
+    if r.limbs.len() > 2u64 { fail BigDecErr.Domain }
+    let v: u64 = 0u64
+    let i = r.limbs.len()
+    while i > 0u64 {
+        i -= 1u64
+        v = v * BIG_BASE + r.limbs[i].to_u64()
+    }
+    if v > 1_000_000_000_000u64 { fail BigDecErr.Domain }
+    let iv = v.to_i64()
+    if r.neg { -iv } else { iv }
+}
+
+/// Arbitrary-precision exponential `exp(x)`, using `10^k` range reduction via `ln(10)`,
+/// argument halving (`r / 2^8`), Taylor series, and 8 repeated squarings.
+pub fn big_exp(x: BigDec, ctx: BigContext) -> BigDec fails { BigDecErr } {
+    if x.limbs.is_empty() { return big_from_i64(1) }
+
+    let top = big_top_exp(x)
+    // Reject impossible reduction factors before expanding a huge exponent.
+    if top > 12 { fail BigDecErr.Domain }
+    let one = big_from_i64(1)
+    if top < -ctx.prec.to_i64() - 2 {
+        // All higher terms are smaller than the rounding window around one.
+        return big_add(one, x, ctx)
+    }
+    // Allow for cancellation when removing a large multiple of ln(10).
+    let extra = if top > 0 { top.to_u32() } else { 0u32 }
+    let wprec = ctx.prec + 16u32 + extra
+    let wctx = BigContext { prec: wprec, rounding: BigRounding.HalfEven }
+
+    // Reduce x = k * ln(10) + r where |r| <= ln(10) / 2 ~ 1.1513.
+    let k: i64 = 0
+    let r = x.clone()
+    if big_cmp(big_abs(x), one) == Ordering.Greater {
+        let ln10 = big_ln10(wprec)?
+        let k_dec = big_div(x, ln10, wctx)?
+        k = big_round_to_i64(k_dec)?
+        if k != 0 {
+            r = big_sub(x, big_mul(big_from_i64(k), ln10, wctx), wctx)
+        }
+    }
+
+    // Halve r 8 times: t = r / 256 so |t| < 0.005.
+    let t = big_div(r, big_from_i64(256), wctx)?
+    let sum = one.clone()
+    let term = one
+    let n: i64 = 1
+    let min_exp = -wprec.to_i64() - 2
+    loop {
+        term = big_div(big_mul(term, t, wctx), big_from_i64(n), wctx)?
+        sum = big_add(sum, term, wctx)
+        if big_is_zero(term) || big_top_exp(term) < min_exp { break }
+        n += 1
+    }
+
+    // Square 8 times: exp(r) = exp(t)^256.
+    for _ in 0u64..8u64 {
+        sum = big_mul(sum, sum, wctx)
+    }
+
+    let scaled = BigDec { neg: false, limbs: sum.limbs, exp: sum.exp + k }
+    big_round_ctx(scaled, ctx)
+}
