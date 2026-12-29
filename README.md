@@ -1,5 +1,7 @@
 # blood-bigdecimal
 
+[![BloodPkg](https://bloodpkg.org/badge/patrickreidy6/blood-bigdecimal.svg)](https://bloodpkg.org/pkg/patrickreidy6/blood-bigdecimal/)
+
 [![Written in Blood](.github/blood.svg)](https://github.com/anomalyco/blood)
 
 Arbitrary-precision decimal arithmetic for [Blood](https://github.com/anomalyco/blood). Choose the number of significant digits for a calculation, then round the result to a fixed number of decimal places when needed.
