@@ -8,7 +8,7 @@ The library stores decimal digits in groups of nine. It uses integer arithmetic 
 
 ## Install
 
-From a Blood project, run
+[BloodPkg lists this package](https://bloodpkg.org/pkg/patrickreidy6/blood-bigdecimal/). To install v0.1.0 from GitHub, run this in a Blood project.
 
 ```sh
 blood pkg add github:patrickreidy6/blood-bigdecimal@v0.1.0 --name bigdecimal
@@ -50,6 +50,8 @@ All functions below live in `bigdecimal`. In Blood, use `?` to propagate a possi
 | Round or format | `big_round_ctx(x, ctx)`, `big_quantize(x, places, mode)`, `big_to_fixed_str(x)` |
 
 The seven rounding modes are `HalfEven`, `HalfAwayFromZero`, `HalfTowardZero`, `TowardZero`, `AwayFromZero`, `Ceiling` and `Floor`. A negative number of places rounds to the left of the decimal point. For example, `-2` rounds to hundreds.
+
+For exact comparisons, pass the original text to `big_parse` before any conversion that might round it. `big_cmp` treats `1.20` and `1.2` as equal and distinguishes both from `1.20000000000000000000000000001`. Keep the original text separately if you need to reproduce the spelling. Use `big_quantize` when the result needs a fixed number of decimal places.
 
 ### Behavior and limits
 
